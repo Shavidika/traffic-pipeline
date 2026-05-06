@@ -1,0 +1,160 @@
+version: '3.8'
+
+# ─────────────────────────────────────────────
+# Shared Airflow environment
+# ─────────────────────────────────────────────
+x-airflow-env: &airflow-env
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://user:password@postgres/traffic
+  AIRFLOW__CORE__EXECUTOR: LocalExecutor
+  AIRFLOW__CORE__FERNET_KEY: 46BKJoQYlPPOexq0OhDZnIlNepKFf87WFwLt0nFVBOs=
+  AIRFLOW__WEBSERVER__SECRET_KEY: supersecretkey
+  AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+
+x-airflow-volumes: &airflow-volumes
+  - ./airflow/dags:/opt/airflow/dags
+  - ./airflow/reports:/opt/airflow/reports
+
+services:
+
+  # ── Kafka stack ────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.4.0
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+
+  kafka:
+    image: confluentinc/cp-kafka:7.4.0
+    depends_on:
+      - zookeeper
+    ports:
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+
+  # ── PostgreSQL ─────────────────────────────
+  postgres:
+    image: postgres:13
+    environment:
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: traffic
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "user", "-d", "traffic"]
+      interval: 5s
+      retries: 10
+
+  # Creates the 4 traffic tables (idempotent — uses IF NOT EXISTS)
+  db-init:
+    image: postgres:13
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: password
+    volumes:
+      - ./init-db/init.sql:/init.sql
+    command: psql -h postgres -U user -d traffic -f /init.sql
+    restart: "no"
+
+  # Pre-creates Kafka topics so Spark doesn't hit UnknownTopicOrPartitionException
+  kafka-setup:
+    image: confluentinc/cp-kafka:7.4.0
+    depends_on:
+      - kafka
+    command: >
+      bash -c "
+        echo 'Waiting for Kafka...' &&
+        until kafka-topics --bootstrap-server kafka:9092 --list > /dev/null 2>&1; do sleep 2; done &&
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic traffic-data     --partitions 1 --replication-factor 1 &&
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic critical-traffic --partitions 1 --replication-factor 1 &&
+        echo 'Topics created successfully'
+      "
+    restart: "no"
+
+  # ── Spark ──────────────────────────────────
+  spark:
+    image: apache/spark:3.5.0
+    environment:
+      - SPARK_NO_DAEMONIZE=true
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./spark:/opt/spark/work-dir
+
+  spark-worker:
+    image: apache/spark:3.5.0
+    depends_on:
+      - spark
+    environment:
+      - SPARK_NO_DAEMONIZE=true
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark:7077
+    volumes:
+      - ./spark:/opt/spark/work-dir
+
+  # Submits the streaming job; restarts if Kafka/Spark aren't ready yet
+  spark-submit:
+    image: apache/spark:3.5.0
+    depends_on:
+      - spark
+      - kafka
+      - kafka-setup
+      - postgres
+    environment:
+      - SPARK_NO_DAEMONIZE=true
+    command: >
+      /opt/spark/bin/spark-submit
+      --master spark://spark:7077
+      --conf spark.jars.ivy=/tmp/.ivy2
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.0,org.postgresql:postgresql:42.7.0
+      /opt/spark/work-dir/streaming_job.py
+    volumes:
+      - ./spark:/opt/spark/work-dir
+    restart: on-failure
+
+  # ── Airflow ────────────────────────────────
+  airflow-init:
+    image: apache/airflow:2.9.1
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *airflow-env
+    command: bash -c "airflow db migrate && airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@example.com"
+    restart: on-failure
+
+  airflow-webserver:
+    image: apache/airflow:2.9.1
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    ports:
+      - "8081:8080"
+    environment:
+      <<: *airflow-env
+    volumes: *airflow-volumes
+    command: webserver
+    restart: always
+
+  airflow-scheduler:
+    image: apache/airflow:2.9.1
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *airflow-env
+    volumes: *airflow-volumes
+    command: scheduler
+    restart: always
